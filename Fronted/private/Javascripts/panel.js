@@ -14,12 +14,25 @@ var paginaEquipos = 1;
 var paginaAvisos = 1;
 var paginaAuditoria = 1;
 
+// 🏢 Unidades por municipio y mapa equipo→unidad (para el filtro dependiente)
+var unidadesPorMunicipio = {};
+var unidadDeEquipo = {};
+// ↕️ Orden de la tabla de equipos
+var ordenEquipos = { campo: null, dir: 1 };
+
 var chartTipo = null, chartEstado = null, chartMunicipio = null;
 var chartTendencia = null;
 function esc(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function val(id) { var e = document.getElementById(id); return e ? e.value.trim() : ''; }
 function abrirModal(t, c) { document.getElementById('modalTitulo').textContent = t; var cu = document.getElementById('modalCuerpo'); cu.style.padding = '20px'; cu.style.overflowY = 'auto'; cu.innerHTML = c; document.getElementById('modal').style.display = 'flex'; }
 function cerrarModal() { document.getElementById('modal').style.display = 'none'; }
+
+function hijosPanel(o) {
+    if (o.tipo === 'unidad') return o.edificios || [];
+    if (o.tipo === 'edificio') return o.locales || [];
+    if (o.tipo === 'local') return (o.sublocales || []).concat(o.equipos || [], o.servicios || [], o.pcs || []);
+    return [];
+}
 
 document.addEventListener('DOMContentLoaded', function () {
     fetch('/api/sesion', { credentials: 'same-origin' })
@@ -61,7 +74,8 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     document.getElementById('buscador').addEventListener('keyup', function () { paginaEquipos = 1; renderEquipos(); });
-    document.getElementById('filtroMunicipio').addEventListener('change', function () { paginaEquipos = 1; renderEquipos(); });
+    document.getElementById('filtroMunicipio').addEventListener('change', function () { paginaEquipos = 1; poblarFiltroUnidad(); renderEquipos(); });
+    document.getElementById('filtroUnidad').addEventListener('change', function () { paginaEquipos = 1; renderEquipos(); });
     document.getElementById('filtroTipo').addEventListener('change', function () { paginaEquipos = 1; renderEquipos(); });
     document.getElementById('filtroEstado').addEventListener('change', function () { paginaEquipos = 1; renderEquipos(); });
 
@@ -71,7 +85,6 @@ document.addEventListener('DOMContentLoaded', function () {
         return false;
     }, true);
 
-    // 🔧 Botón Aplicar: fuerza type=button y blinda el click
     var btnAp = document.getElementById('btnAplicarAnalitica');
     if (btnAp) {
         btnAp.setAttribute('type', 'button');
@@ -84,7 +97,6 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
-    // 🔧 Filtros auto-reactivos: la analítica se recarga sola al cambiar cualquiera
     var selEq = document.getElementById('selEquipoAnalitica');
     if (selEq) selEq.addEventListener('change', function () { cargarAnalitica(); });
     var selD = document.getElementById('selDias');
@@ -123,6 +135,7 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     cargarMunicipiosFiltro();
+    cargarUnidades().then(function () { poblarFiltroUnidad(); });
     cargarEquipos().then(function () {
         setTimeout(poblarSelectorEquiposAnalitica, 300);
     });
@@ -136,11 +149,54 @@ function cargarMunicipiosFiltro() {
             var sel = document.getElementById('filtroMunicipio');
             for (var i = 0; i < lista.length; i++) {
                 var op = document.createElement('option');
-                op.value = lista[i].nombre;
+                op.value = lista[i].id;
                 op.textContent = lista[i].nombre;
                 sel.appendChild(op);
             }
         }).catch(function () { });
+}
+
+// 🏢 Carga las unidades de cada municipio y mapea cada equipo a su unidad ancestro
+function cargarUnidades() {
+    return fetch('/api/municipios', { credentials: 'same-origin' })
+        .then(function (r) { return r.json(); })
+        .then(function (ms) {
+            var proms = ms.map(function (m) {
+                return fetch('/api/topologia/db/' + encodeURIComponent(m.id), { credentials: 'same-origin' })
+                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (topo) {
+                        unidadesPorMunicipio[m.id] = [];
+                        if (!topo) return;
+                        (topo.unidades || []).forEach(function (u) {
+                            var un = { id: u.id, nombre: u.descripcion || u.nombre || u.id };
+                            unidadesPorMunicipio[m.id].push(un);
+                            var reg = function (o) {
+                                unidadDeEquipo[o.id] = { munId: m.id, unidadId: u.id, unidadNombre: un.nombre };
+                                hijosPanel(o).forEach(reg);
+                            };
+                            reg(u);
+                        });
+                    }).catch(function () { });
+            });
+            return Promise.all(proms);
+        }).catch(function () { });
+}
+
+function poblarFiltroUnidad() {
+    var sel = document.getElementById('filtroUnidad');
+    var muni = val('filtroMunicipio');
+    while (sel.options.length > 1) sel.remove(1);
+    if (!muni) { sel.disabled = true; sel.value = ''; sel.title = 'Elige primero un municipio'; return; }
+    sel.disabled = false;
+    sel.title = 'Unidades de este municipio';
+    var us = unidadesPorMunicipio[muni] || [];
+    for (var i = 0; i < us.length; i++) {
+        var op = document.createElement('option');
+        op.value = us[i].id;
+        op.textContent = us[i].nombre;
+        sel.appendChild(op);
+    }
+    sel.value = '';
 }
 
 function cargarEquipos() {
@@ -154,13 +210,15 @@ function cargarEquipos() {
 function filtrarEquipos() {
     var q = val('buscador').toLowerCase();
     var muni = val('filtroMunicipio');
+    var uni = val('filtroUnidad');
     var tipo = val('filtroTipo');
     var estado = val('filtroEstado');
     var out = [];
     for (var i = 0; i < equiposCache.length; i++) {
         var e = equiposCache[i];
         if (q && (e.nombre + ' ' + e.ip + ' ' + e.municipio + ' ' + e.tipo).toLowerCase().indexOf(q) === -1) continue;
-        if (muni && e.municipio !== muni) continue;
+        if (muni && e.municipioId !== muni) continue;
+        if (uni) { var ud = unidadDeEquipo[e.id]; if (!ud || ud.unidadId !== uni) continue; }
         if (tipo && e.tipo !== tipo) continue;
         if (estado && e.estado !== estado) continue;
         out.push(e);
@@ -168,14 +226,43 @@ function filtrarEquipos() {
     return out;
 }
 
+function cmpEquipos(a, b) {
+    var c = ordenEquipos.campo;
+    if (!c) return 0;
+    var va, vb;
+    if (c === 'prioridad') {
+        var r = { alta: 0, media: 1, baja: 2 };
+        va = r[a.prioridad] != null ? r[a.prioridad] : 3;
+        vb = r[b.prioridad] != null ? r[b.prioridad] : 3;
+    } else if (c === 'estado') {
+        var r2 = { online: 0, degradado: 1, offline: 2, desconocido: 3 };
+        va = r2[a.estado] != null ? r2[a.estado] : 4;
+        vb = r2[b.estado] != null ? r2[b.estado] : 4;
+    } else {
+        va = String(a[c] == null ? '' : a[c]).toLowerCase();
+        vb = String(b[c] == null ? '' : b[c]).toLowerCase();
+    }
+    if (va < vb) return -1 * ordenEquipos.dir;
+    if (va > vb) return 1 * ordenEquipos.dir;
+    return 0;
+}
+
 function renderEquipos() {
     var filtrados = filtrarEquipos();
+    if (ordenEquipos.campo) filtrados.sort(cmpEquipos);
     var totalPaginas = Math.max(1, Math.ceil(filtrados.length / TAM_PAGINA));
     if (paginaEquipos > totalPaginas) paginaEquipos = totalPaginas;
     var inicio = (paginaEquipos - 1) * TAM_PAGINA;
     var pagina = filtrados.slice(inicio, inicio + TAM_PAGINA);
 
-    var html = '<table><tr><th>Estado</th><th>Tipo</th><th>Descripción</th><th>IP</th><th>Municipio</th><th>Prioridad</th><th>Acciones</th></tr>';
+    var cols = [['estado', 'Estado'], ['tipo', 'Tipo'], ['nombre', 'Descripción'], ['ip', 'IP'], ['municipio', 'Municipio'], ['prioridad', 'Prioridad']];
+    var html = '<table><tr>';
+    for (var c = 0; c < cols.length; c++) {
+        var key = cols[c][0];
+        var ind = (ordenEquipos.campo === key) ? (ordenEquipos.dir === 1 ? ' ▲' : ' ▼') : '';
+        html += '<th data-sort="' + key + '" style="cursor:pointer;" title="Clic para ordenar">' + cols[c][1] + ind + '</th>';
+    }
+    html += '<th>Acciones</th></tr>';
     if (!pagina.length) html += '<tr><td colspan="7"><div class="vacio">Sin resultados</div></td></tr>';
     for (var i = 0; i < pagina.length; i++) {
         var e = pagina[i];
@@ -188,6 +275,17 @@ function renderEquipos() {
     document.getElementById('tablaEquipos').innerHTML = html;
 
     renderPaginacion('paginacionEquipos', paginaEquipos, totalPaginas, filtrados.length, function (p) { paginaEquipos = p; renderEquipos(); });
+
+    var ths = document.querySelectorAll('#tablaEquipos th[data-sort]');
+    for (var t = 0; t < ths.length; t++) {
+        ths[t].addEventListener('click', function () {
+            var campo = this.getAttribute('data-sort');
+            if (ordenEquipos.campo === campo) ordenEquipos.dir *= -1;
+            else { ordenEquipos.campo = campo; ordenEquipos.dir = 1; }
+            paginaEquipos = 1;
+            renderEquipos();
+        });
+    }
 
     var btns = document.querySelectorAll('#tablaEquipos [data-ver]');
     for (var b = 0; b < btns.length; b++) {
@@ -218,11 +316,13 @@ function renderPaginacion(contId, pagina, totalPaginas, totalItems, cb) {
 }
 
 function abrirModalEquipo(e) {
+    var ud = unidadDeEquipo[e.id];
     var html = '<div class="fila-datos"><span class="k">Estado</span><span class="v"><span class="dot estado-' + e.estado + '"></span> ' + e.estado + '</span></div>' +
         '<div class="fila-datos"><span class="k">Tipo</span><span class="v">' + esc(e.tipo) + '</span></div>' +
         '<div class="fila-datos"><span class="k">Descripción</span><span class="v">' + esc(e.nombre) + '</span></div>' +
         '<div class="fila-datos"><span class="k">IP</span><span class="v">' + esc(e.ip) + '</span></div>' +
         '<div class="fila-datos"><span class="k">Municipio</span><span class="v">' + esc(e.municipio) + '</span></div>' +
+        (ud ? '<div class="fila-datos"><span class="k">Unidad</span><span class="v">' + esc(ud.unidadNombre) + '</span></div>' : '') +
         '<div class="fila-datos"><span class="k">Prioridad de alertas</span><span class="v">' + esc(e.prioridad) + '</span></div>';
     html += '<div style="margin-top:18px;text-align:center;">';
     if (e.gestion === 'SSH') html += '<button class="btn b-oscuro" id="mSSH">🔐 Abrir SSH</button>';
@@ -238,11 +338,11 @@ function abrirModalEquipo(e) {
     if ((b = document.getElementById('mSSH'))) b.onclick = function () { abrirConsolaSSH(e.ip, e.nombre, e.id); };
     if ((b = document.getElementById('mWeb'))) b.onclick = function () { abrirWeb(e.ip, e.nombre); };
     if ((b = document.getElementById('mTel'))) b.onclick = function () { abrirModal('📟 Telnet', '<p>Ejecuta:</p><div style="background:#1e1e1e;color:#0f0;padding:10px;font-family:monospace;">telnet ' + esc(e.ip) + '</div>'); };
-    
+
     if ((b = document.getElementById('mMapa'))) b.onclick = function () {
         window.open('/private/topologia.html?municipio=' + encodeURIComponent(e.municipioId) + '&nombre=' + encodeURIComponent(e.municipio) + '&enfocar=' + encodeURIComponent(e.id), '_blank');
     };
-    
+
     if ((b = document.getElementById('mEditar'))) b.onclick = function () { abrirModalEditarEquipo(e); };
     if ((b = document.getElementById('mEliminar'))) b.onclick = function () { eliminarEquipoDesdePanel(e); };
     document.getElementById('mCerrar').onclick = cerrarModal;
@@ -689,7 +789,7 @@ function obtenerDatosParaExportar(cb) {
         .then(function (r) { return r.json(); })
         .then(function (lista) { cb(lista); })
         .catch(function () { alert('Error al cargar datos para exportar'); });
-}
+}s
 
 function exportarExcel() {
     obtenerDatosParaExportar(function (lista) {

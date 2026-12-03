@@ -55,6 +55,9 @@ var rolUsuario = null;
 // Curvas: arrastre de puntos de control
 var arrastreCurva = null;
 
+// 🌐 Curvas de conexiones GLOBALES: persisten en la capa geo del servidor
+var CAPA_GEO = { locks: {}, pos: {}, curvas: {} };
+
 function puedeEditar() {
     return rolUsuario === 'superadmin' || rolUsuario === 'admin';
 }
@@ -150,6 +153,25 @@ function guardar() {
             ind.textContent = '❌ Error al guardar';
             setTimeout(function () { ind.textContent = ''; }, 3000);
         });
+}
+
+// 🌐 Capa geo (curvas de globales)
+function cargarCapaGeo() {
+    fetch('/api/geo/capa', { credentials: 'same-origin' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (c) { if (c) { CAPA_GEO = { locks: c.locks || {}, pos: c.pos || {}, curvas: c.curvas || {} }; dibujarConexiones(); } })
+        .catch(function () { });
+}
+function guardarCurvaGlobal(id) {
+    fetch('/api/geo/enlace/' + encodeURIComponent(id), {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
+        body: JSON.stringify({ locked: !!CAPA_GEO.locks[id], puntos: CAPA_GEO.curvas[id] || [] })
+    }).catch(function (e) { console.error('Error guardando curva global:', e); });
+}
+function getPuntosCon(con, esGlobal) { return esGlobal ? (CAPA_GEO.curvas[con.id] || []) : (con.puntosControl || []); }
+function setPuntosCon(con, esGlobal, arr) {
+    if (esGlobal) { if (arr && arr.length) CAPA_GEO.curvas[con.id] = arr; else delete CAPA_GEO.curvas[con.id]; }
+    else { if (arr && arr.length) con.puntosControl = arr; else delete con.puntosControl; }
 }
 
 function esContenedor(tipo) { return tipo === 'unidad' || tipo === 'edificio' || tipo === 'local'; }
@@ -735,12 +757,74 @@ function pathD(pts) {
     for (var i = 0; i < pts.length; i++) d += (i === 0 ? 'M' : 'L') + pts[i].x.toFixed(1) + ' ' + pts[i].y.toFixed(1);
     return d;
 }
-function trazoPx(con, pA, pB, idx, n) {
-    var man = con.puntosControl, pts = [pA];
+// 🧭 Centroides geográficos para orientar las troncales hacia su dirección real
+var GEO_CENT = {};
+function normGeo(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, ''); }
+function canonGeo(s) {
+    var n = normGeo(s), m = {
+        pinar: 'pinardelrio', pinardelrio: 'pinardelrio',
+        consolacion: 'consolaciondelsur', consolaciondelsur: 'consolaciondelsur',
+        sanjuan: 'sanjuanymartinez', sanjuanymartinez: 'sanjuanymartinez',
+        minas: 'minasdematahambre', minasdematahambre: 'minasdematahambre', minasmatahambre: 'minasdematahambre',
+        palma: 'lapalma', lapalma: 'lapalma',
+        palacios: 'lospalacios', lospalacios: 'lospalacios',
+        sandino: 'sandino', mantua: 'mantua', guane: 'guane', vinales: 'vinales', sanluis: 'sanluis'
+    };
+    return m[n] || n;
+}
+function centroideDe(nombre) { return GEO_CENT[canonGeo(nombre)] || null; }
+function cargarGeoCentroides() {
+    fetch('/private/geo/municipios.geojson', { credentials: 'same-origin' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (gj) {
+            if (!gj || !gj.features || typeof L === 'undefined') return;
+            gj.features.forEach(function (f) {
+                if (!f || !f.geometry) return;
+                var nm = (f.properties && (f.properties.name || f.properties.nombre)) || '';
+                try {
+                    var c = L.geoJSON(f).getBounds().getCenter();
+                    GEO_CENT[canonGeo(nm)] = { lat: c.lat, lng: c.lng };
+                } catch (e) { }
+            });
+            dibujarConexiones();
+        })
+        .catch(function () { });
+}
+// Dirección en pantalla (y crece hacia abajo) desde un municipio hacia otro
+function direccionHacia(localNombre, remotoNombre) {
+    var a = centroideDe(localNombre), b = centroideDe(remotoNombre);
+    if (!a || !b) return { x: 1, y: 0 };
+    var dx = b.lng - a.lng, dy = -(b.lat - a.lat);
+    var len = Math.sqrt(dx * dx + dy * dy);
+    if (len < 1e-9) return { x: 1, y: 0 };
+    return { x: dx / len, y: dy / len };
+}
+// 🧭 Dirección hacia el contenedor hermano que esconde el otro extremo,
+// usando el plano px del padre. Funciona en cualquier nivel de la ruta.
+function direccionExternaHacia(otroId) {
+    if (!ruta.length) return { x: 1, y: 0 };
+    var actual = ruta[ruta.length - 1];
+    var padre = ruta.length >= 2 ? ruta[ruta.length - 2] : null;
+    var hermanos = padre ? hijosDe(padre) : datos.unidades;
+    var herm = null;
+    for (var i = 0; i < hermanos.length; i++) {
+        if (hermanos[i].id === actual.id) continue;
+        if (hermanos[i].id === otroId || contieneId(hermanos[i], otroId)) { herm = hermanos[i]; break; }
+    }
+    if (!herm) return { x: 1, y: 0 };
+    var ax = actual.x + actual.width / 2, ay = actual.y + actual.height / 2;
+    var bx = herm.x + herm.width / 2, by = herm.y + herm.height / 2;
+    var dx = bx - ax, dy = by - ay;
+    var len = Math.sqrt(dx * dx + dy * dy);
+    if (len < 1e-6) return { x: 1, y: 0 };
+    return { x: dx / len, y: dy / len };
+}
+function trazoPx(con, pA, pB, idx, n, esGlobal) {
+    var man = getPuntosCon(con, esGlobal), pts = [pA];
     if (man && man.length) man.forEach(function (p) { pts.push({ x: p[0], y: p[1] }); });
     else if (n > 1) {
         var dx = pB.x - pA.x, dy = pB.y - pA.y, len = Math.sqrt(dx * dx + dy * dy) || 1;
-        var off = (idx - (n - 1) / 2) * 12;
+        var off = (idx - (n - 1) / 2) * 16;
         pts.push({ x: (pA.x + pB.x) / 2 - dy / len * off, y: (pA.y + pB.y) / 2 + dx / len * off });
     }
     pts.push(pB);
@@ -762,8 +846,8 @@ function dibujarConexiones() {
         var pB = repB ? puntoCentro(repB) : null;
         if (!pA && !pB) continue;
         var extA = false, extB = false;
-        if (!pA && pB) { pA = { x: 0, y: pB.y }; extA = true; }
-        if (!pB && pA) { pB = { x: 0, y: pA.y }; extB = true; }
+        if (!pA && pB) { var dA = direccionExternaHacia(con.desde); pA = { x: pB.x + dA.x * 4000, y: pB.y + dA.y * 4000 }; extA = true; }
+        if (!pB && pA) { var dB = direccionExternaHacia(con.hasta); pB = { x: pA.x + dB.x * 4000, y: pA.y + dB.y * 4000 }; extB = true; }
         if (!pA || !pB) continue;
         var cA = { x: pA.x, y: pA.y }, cB = { x: pB.x, y: pB.y };
         if (repA) pA = puntoBorde(repA, cA.x, cA.y, cB.x, cB.y);
@@ -784,7 +868,7 @@ function dibujarConexiones() {
             try {
                 var con = item.con;
                 var total = conteo[item.clave];
-                var pts = trazoPx(con, item.pA, item.pB, item.idx, total);
+                var pts = trazoPx(con, item.pA, item.pB, item.idx, total, false);
                 var d = pathD(pts);
 
                 var objA = buscarObjPorId(con.desde);
@@ -892,9 +976,8 @@ function dibujarConexiones() {
                 });
                 svg.appendChild(hit);
 
-                // Handles de curva (solo conexión seleccionada y editable)
                 if (con.id === conexionSeleccionada && puedeEditar()) {
-                    dibujarHandles(svg, con, item);
+                    dibujarHandles(svg, con, item, false);
                 }
             } catch (err) {
                 console.error('Error dibujando conexión ' + con.id + ':', err);
@@ -905,9 +988,8 @@ function dibujarConexiones() {
     dibujarConexionesGlobalesEnTopologia();
 }
 
-function dibujarHandles(svg, con, item) {
-    var man = con.puntosControl || [];
-    // puntos sólidos
+function dibujarHandles(svg, con, item, esGlobal) {
+    var man = getPuntosCon(con, esGlobal);
     man.forEach(function (p, i) {
         var h = document.createElementNS(SVGNS, 'circle');
         h.setAttribute('cx', p[0]); h.setAttribute('cy', p[1]); h.setAttribute('r', 7);
@@ -918,17 +1000,16 @@ function dibujarHandles(svg, con, item) {
         h.style.cursor = 'grab';
         h.addEventListener('mousedown', function (e) {
             e.stopPropagation(); e.preventDefault();
-            arrastreCurva = { con: con, idx: i, ghost: false };
+            arrastreCurva = { con: con, idx: i, ghost: false, global: esGlobal };
         });
         h.addEventListener('contextmenu', function (e) {
             e.preventDefault(); e.stopPropagation();
-            man.splice(i, 1);
-            if (!man.length) delete con.puntosControl; else con.puntosControl = man;
-            guardar(); dibujarConexiones();
+            var arr = getPuntosCon(con, esGlobal).slice(); arr.splice(i, 1); setPuntosCon(con, esGlobal, arr);
+            if (esGlobal) guardarCurvaGlobal(con.id); else guardar();
+            dibujarConexiones();
         });
         svg.appendChild(h);
     });
-    // puntos fantasma en el medio de cada tramo
     var anclas = [item.pA].concat(man.map(function (p) { return { x: p[0], y: p[1] }; }), [item.pB]);
     for (var t = 0; t < anclas.length - 1; t++) {
         (function (tramo) {
@@ -947,9 +1028,8 @@ function dibujarHandles(svg, con, item) {
             g.appendChild(tt);
             g.addEventListener('mousedown', function (e) {
                 e.stopPropagation(); e.preventDefault();
-                if (!con.puntosControl) con.puntosControl = [];
-                con.puntosControl.splice(tramo, 0, [mid.x, mid.y]);
-                arrastreCurva = { con: con, idx: tramo, ghost: true };
+                var arr = getPuntosCon(con, esGlobal).slice(); arr.splice(tramo, 0, [mid.x, mid.y]); setPuntosCon(con, esGlobal, arr);
+                arrastreCurva = { con: con, idx: tramo, ghost: true, global: esGlobal };
                 dibujarConexiones();
             });
             svg.appendChild(g);
@@ -957,6 +1037,7 @@ function dibujarHandles(svg, con, item) {
     }
 }
 
+// 🌐 Globales: abanico separado + curvas persistidas + hover/click con info
 function dibujarConexionesGlobalesEnTopologia() {
     fetch('/api/topologia/conexiones-globales', { credentials: 'same-origin' })
         .then(function (r) { return r.json(); })
@@ -964,6 +1045,9 @@ function dibujarConexionesGlobalesEnTopologia() {
             window.conexionesGlobalesActivas = globales;
             var svg = document.getElementById('capa-conexiones');
             if (!svg) return;
+            var localNombre = datos.nombre || nombreMunicipioActual;
+            var grupos = {};
+            var items = [];
             for (var i = 0; i < globales.length; i++) {
                 var cg = globales[i];
                 var esDesdeAqui = cg.desde_municipio_id === municipioId;
@@ -971,49 +1055,144 @@ function dibujarConexionesGlobalesEnTopologia() {
                 if (!esDesdeAqui && !esHastaAqui) continue;
                 var equipoLocalId = esDesdeAqui ? cg.desde_id : cg.hasta_id;
                 var munRemoto = esDesdeAqui ? cg.hasta_municipio_nombre : cg.desde_municipio_nombre;
-                var munRemotoId = esDesdeAqui ? cg.hasta_municipio_id : cg.desde_municipio_id;
-                var eqRemotoId = esDesdeAqui ? cg.hasta_id : cg.desde_id;
                 var repLocal = representanteVisible(equipoLocalId);
                 if (!repLocal) continue;
                 var pLocal = puntoCentro(repLocal);
                 if (!pLocal) continue;
-                var pRemoto = { x: esDesdeAqui ? 3000 : 0, y: pLocal.y };
-                var line = document.createElementNS(SVGNS, 'line');
-                line.setAttribute('x1', pLocal.x); line.setAttribute('y1', pLocal.y);
-                line.setAttribute('x2', pRemoto.x); line.setAttribute('y2', pRemoto.y);
-                line.setAttribute('stroke', cg.tipo === 'FO' ? '#ff9f1c' : '#70e000');
-                line.setAttribute('stroke-width', '5');
-                line.setAttribute('stroke-dasharray', '12 8');
-                line.setAttribute('stroke-linecap', 'round');
-                line.setAttribute('opacity', '0.85');
-                line.setAttribute('pointer-events', 'stroke');
-                line.style.cursor = 'pointer';
-                var offsetLabelX = esDesdeAqui ? 40 : -40;
-                var lbl = document.createElementNS(SVGNS, 'text');
-                lbl.setAttribute('x', pLocal.x + offsetLabelX); lbl.setAttribute('y', pLocal.y - 15);
-                lbl.setAttribute('text-anchor', 'middle'); lbl.setAttribute('fill', '#ff9f1c');
-                lbl.setAttribute('font-size', '14'); lbl.setAttribute('font-weight', 'bold');
-                lbl.setAttribute('pointer-events', 'none');
-                lbl.setAttribute('style', 'text-shadow:1px 1px 3px #000;');
-                lbl.textContent = '🔗 ' + munRemoto;
-                var title = document.createElementNS(SVGNS, 'title');
-                title.textContent = '🔗 CONEXIÓN INTER-MUNICIPIOS\nDestino: ' + munRemoto + '\nTipo: ' + cg.tipo + '\nVelocidad: ' + cg.velocidad +
-                    (cg.puerto_desde ? '\nPuerto local: ' + cg.puerto_desde : '') +
-                    (cg.puerto_hasta ? '\nPuerto remoto: ' + cg.puerto_hasta : '') +
-                    '\n\nClick para ir al otro municipio →';
-                line.appendChild(title);
-                (function (mId, eId) {
-                    line.addEventListener('click', function (e) {
+                // 🧭 dirección real hacia el municipio remoto
+                var dir = direccionHacia(localNombre, munRemoto);
+                var pRemoto = { x: pLocal.x + dir.x * 4000, y: pLocal.y + dir.y * 4000 };
+                // salir por el borde de la caja que mira hacia esa dirección
+                var pBorde = puntoBorde(repLocal, pLocal.x, pLocal.y, pRemoto.x, pRemoto.y);
+                var clave = repLocal.id + '|' + (dir.x.toFixed(2)) + ',' + (dir.y.toFixed(2));
+                var it = { cg: cg, pL: pBorde, pR: pRemoto, dir: dir, rep: repLocal, munRemoto: munRemoto, clave: clave, idx: 0 };
+                items.push(it);
+                (grupos[clave] = grupos[clave] || []).push(it);
+            }
+            Object.keys(grupos).forEach(function (k) {
+                var arr = grupos[k];
+                for (var t = 0; t < arr.length; t++) { arr[t].idx = t; arr[t].total = arr.length; }
+            });
+
+            for (var j = 0; j < items.length; j++) {
+                (function (it) {
+                    var cg = it.cg;
+                    var conLike = { id: cg.id, tipo: cg.tipo, velocidad: cg.velocidad, desde: cg.desde_id, hasta: cg.hasta_id, puertoDesde: cg.puerto_desde, puertoHasta: cg.puerto_hasta };
+                    var item = { pA: it.pL, pB: it.pR, idx: it.idx, repA: it.rep, repB: null, extA: false, extB: true };
+                    var pts = trazoPx(conLike, item.pA, item.pB, item.idx, it.total, true);
+                    var d = pathD(pts);
+                    var sel = (cg.id === conexionSeleccionada);
+                    var color = cg.tipo === 'FO' ? '#ff9f1c' : '#70e000';
+
+                    var line = document.createElementNS(SVGNS, 'path');
+                    line.setAttribute('d', d);
+                    line.setAttribute('class', 'linea-conexion');
+                    line.setAttribute('data-con', cg.id);
+                    line.setAttribute('stroke', color);
+                    line.setAttribute('stroke-width', sel ? 7 : 5);
+                    line.setAttribute('fill', 'none');
+                    line.setAttribute('stroke-dasharray', '12 8');
+                    line.setAttribute('stroke-linecap', 'round');
+                    line.setAttribute('opacity', '0.9');
+                    line.setAttribute('pointer-events', 'none');
+                    svg.appendChild(line);
+
+                    if (!sel) {
+                        for (var pp = 0; pp < 2; pp++) {
+                            var c = document.createElementNS(SVGNS, 'circle');
+                            c.setAttribute('r', '3.5'); c.setAttribute('class', 'paquete'); c.setAttribute('data-con', cg.id);
+                            c.setAttribute('data-offset', (pp / 2).toFixed(2)); c.setAttribute('fill', '#ffffff');
+                            c.setAttribute('pointer-events', 'none'); c.setAttribute('cx', pts[0].x); c.setAttribute('cy', pts[0].y);
+                            svg.appendChild(c);
+                        }
+                    }
+
+                    var hit = document.createElementNS(SVGNS, 'path');
+                    hit.setAttribute('d', d);
+                    hit.setAttribute('class', 'linea-hit');
+                    hit.setAttribute('stroke', 'transparent');
+                    hit.setAttribute('stroke-width', '16');
+                    hit.setAttribute('fill', 'none');
+                    hit.setAttribute('stroke-linecap', 'round');
+                    hit.setAttribute('pointer-events', 'stroke');
+                    hit.style.cursor = 'pointer';
+                    var title = document.createElementNS(SVGNS, 'title');
+                    title.textContent = '🔗 INTER-MUNICIPIO\nRemoto: ' + it.munRemoto + '\n' + cg.tipo + ' · ' + cg.velocidad + '\nClick: info / curvas';
+                    hit.appendChild(title);
+                    hit.addEventListener('mousedown', function (e) { e.stopPropagation(); });
+                    hit.addEventListener('click', function (e) {
                         e.stopPropagation();
-                        window.open('/private/topologia.html?municipio=' + encodeURIComponent(mId) + '&enfocar=' + encodeURIComponent(eId), '_blank');
+                        conexionSeleccionada = cg.id; seleccion = null;
+                        dibujarConexiones();
+                        mostrarPanelGlobal(cg);
                     });
-                })(munRemotoId, eqRemotoId);
-                svg.appendChild(line);
-                svg.appendChild(lbl);
+                    hit.addEventListener('contextmenu', function (e) { e.preventDefault(); e.stopPropagation(); ctxGlobal(e, cg); });
+                    svg.appendChild(hit);
+
+                    if (sel && puedeEditar()) dibujarHandles(svg, conLike, item, true);
+
+                    var lbl = document.createElementNS(SVGNS, 'text');
+                    lbl.setAttribute('x', it.pL.x + it.dir.x * 46);
+                    lbl.setAttribute('y', it.pL.y + it.dir.y * 46 - 6);
+                    lbl.setAttribute('text-anchor', 'middle'); lbl.setAttribute('fill', '#ff9f1c');
+                    lbl.setAttribute('font-size', '13'); lbl.setAttribute('font-weight', 'bold');
+                    lbl.setAttribute('pointer-events', 'none');
+                    lbl.setAttribute('style', 'text-shadow:1px 1px 3px #000;');
+                    lbl.textContent = '🔗 ' + it.munRemoto;
+                    svg.appendChild(lbl);
+                })(items[j]);
             }
         })
         .catch(function (e) { console.error('Error cargando conexiones globales:', e); });
 }
+
+function mostrarPanelGlobal(cg) {
+    var esDesde = cg.desde_municipio_id === municipioId;
+    var otroMun = esDesde ? cg.hasta_municipio_nombre : cg.desde_municipio_nombre;
+    var otroMunId = esDesde ? cg.hasta_municipio_id : cg.desde_municipio_id;
+    var otroEq = esDesde ? cg.hasta_id : cg.desde_id;
+    var localEq = esDesde ? cg.desde_id : cg.hasta_id;
+    var pLocal = esDesde ? cg.puerto_desde : cg.puerto_hasta;
+    var pRemoto = esDesde ? cg.puerto_hasta : cg.puerto_desde;
+    var h = '<h3>🔗 ENLACE INTER-MUNICIPIO</h3>';
+    h += '<p><strong>Equipo local:</strong> ' + esc(nombreDe(buscarObjPorId(localEq))) + '</p>';
+    h += '<p><strong>Puerto local:</strong> ' + (pLocal == null ? '—' : pLocal) + '</p>';
+    h += '<p><strong>Municipio remoto:</strong> ' + esc(otroMun) + '</p>';
+    h += '<p><strong>Equipo remoto:</strong> ' + esc(otroEq) + '</p>';
+    h += '<p><strong>Puerto remoto:</strong> ' + (pRemoto == null ? '—' : pRemoto) + '</p>';
+    h += '<p><strong>Medio:</strong> ' + esc(cg.tipo) + ' · <strong>Velocidad:</strong> ' + esc(cg.velocidad || '—') + '</p>';
+    h += '<p style="font-size:11px;color:#9fb3c8;margin-top:8px;">Curvas: arrastra los puntos tenues del medio de la línea. Clic derecho sobre un punto sólido lo elimina.</p>';
+    h += '<button class="btn-add" id="btnIrOtro" style="margin-top:10px;">↗ Ir a ' + esc(otroMun) + '</button>';
+    if (puedeEditar()) h += '<button class="btn-del" id="btnEliminarGlobal" style="margin-top:8px;">Eliminar enlace</button>';
+    document.getElementById('panel-contenido').innerHTML = h;
+    document.getElementById('btnIrOtro').addEventListener('click', function () { window.open('/private/topologia.html?municipio=' + encodeURIComponent(otroMunId) + '&enfocar=' + encodeURIComponent(otroEq), '_blank'); });
+    var be = document.getElementById('btnEliminarGlobal');
+    if (be) {
+        var conf = false;
+        be.addEventListener('click', function () {
+            if (!conf) { conf = true; this.textContent = '¿Confirmar eliminación?'; this.style.background = 'red'; return; }
+            fetch('/api/topologia/conexiones-globales/' + encodeURIComponent(cg.id), { method: 'DELETE', credentials: 'same-origin' })
+                .then(function () { conexionSeleccionada = null; dibujarConexiones(); panelVacio(); });
+        });
+    }
+}
+function ctxGlobal(e, cg) {
+    var it = [{ k: 'info', i: 'ℹ️', t: 'Ver información', fn: function () { conexionSeleccionada = cg.id; dibujarConexiones(); mostrarPanelGlobal(cg); } }];
+    if (puedeEditar()) {
+        it.push({
+            k: 'pt', i: '➕', t: 'Añadir punto de curva aquí', fn: function () {
+                var svg = document.getElementById('capa-conexiones'); var r = svg.getBoundingClientRect();
+                var arr = (CAPA_GEO.curvas[cg.id] || []).slice(); arr.push([e.clientX - r.left, e.clientY - r.top]);
+                CAPA_GEO.curvas[cg.id] = arr; conexionSeleccionada = cg.id; guardarCurvaGlobal(cg.id); dibujarConexiones();
+            }
+        });
+        it.push({ k: 'st', i: '〰️', t: 'Enderezar', dis: !(CAPA_GEO.curvas[cg.id] && CAPA_GEO.curvas[cg.id].length), fn: function () { delete CAPA_GEO.curvas[cg.id]; guardarCurvaGlobal(cg.id); dibujarConexiones(); } });
+        it.push('-');
+        it.push({ k: 'del', i: '🗑', t: 'Eliminar enlace', cls: 'del', fn: function () { fetch('/api/topologia/conexiones-globales/' + encodeURIComponent(cg.id), { method: 'DELETE', credentials: 'same-origin' }).then(function () { conexionSeleccionada = null; dibujarConexiones(); panelVacio(); }); } });
+    }
+    abrirCtx(e, it, '🔗 Inter-municipio');
+}
+function nombreDe(o) { return o ? (o.descripcion || o.nombre || o.id) : '?'; }
 
 function abrirModal(titulo, contenido) {
     var modal = document.getElementById('modal');
@@ -1588,15 +1767,17 @@ function ctxLienzo(e) {
 function ctxConexion(e, con) {
     var it = [{ k: 'prop', i: 'ℹ️', t: 'Propiedades', fn: function () { conexionSeleccionada = con.id; dibujarConexiones(); mostrarPanelConexion(con); } }];
     if (puedeEditar()) {
-        it.push({ k: 'pt', i: '➕', t: 'Añadir punto de curva aquí', fn: function () {
-            if (!con.puntosControl) con.puntosControl = [];
-            var svg = document.getElementById('capa-conexiones');
-            var rect = svg.getBoundingClientRect();
-            var x = e.clientX - rect.left, y = e.clientY - rect.top;
-            con.puntosControl.push([x, y]);
-            conexionSeleccionada = con.id;
-            guardar(); dibujarConexiones();
-        } });
+        it.push({
+            k: 'pt', i: '➕', t: 'Añadir punto de curva aquí', fn: function () {
+                if (!con.puntosControl) con.puntosControl = [];
+                var svg = document.getElementById('capa-conexiones');
+                var rect = svg.getBoundingClientRect();
+                var x = e.clientX - rect.left, y = e.clientY - rect.top;
+                con.puntosControl.push([x, y]);
+                conexionSeleccionada = con.id;
+                guardar(); dibujarConexiones();
+            }
+        });
         it.push({ k: 'straight', i: '〰️', t: 'Enderezar', dis: !(con.puntosControl && con.puntosControl.length), fn: function () { delete con.puntosControl; guardar(); dibujarConexiones(); } });
         it.push('-');
         it.push({ k: 'del', i: '🗑', t: 'Eliminar conexión', cls: 'del', fn: function () { eliminarConexion(con); } });
@@ -1611,8 +1792,9 @@ document.addEventListener('mousemove', function (e) {
         var rect = svg.getBoundingClientRect();
         var x = e.clientX - rect.left, y = e.clientY - rect.top;
         var con = arrastreCurva.con;
-        if (!con.puntosControl) con.puntosControl = [];
-        con.puntosControl[arrastreCurva.idx] = [x, y];
+        var arr = getPuntosCon(con, arrastreCurva.global).slice();
+        arr[arrastreCurva.idx] = [x, y];
+        setPuntosCon(con, arrastreCurva.global, arr);
         dibujarConexiones();
         return;
     }
@@ -1638,7 +1820,13 @@ document.addEventListener('mousemove', function (e) {
 });
 
 document.addEventListener('mouseup', function () {
-    if (arrastreCurva) { arrastreCurva = null; guardar(); dibujarConexiones(); return; }
+    if (arrastreCurva) {
+        var g = arrastreCurva.global, id = arrastreCurva.con.id;
+        arrastreCurva = null;
+        if (g) guardarCurvaGlobal(id); else guardar();
+        dibujarConexiones();
+        return;
+    }
     if (redimension) { redimension = null; guardar(); return; }
     if (arrastre) {
         var a = arrastre;
@@ -1934,6 +2122,8 @@ function abrirModalExportar() {
 
 function iniciar() {
     cargar();
+    cargarCapaGeo();
+    cargarGeoCentroides();
     fetch('/api/sesion', { credentials: 'same-origin' })
         .then(function (r) { return r.json(); })
         .then(function (s) { rolUsuario = s.rol || 'operador'; nombreUsuario = s.nombre || ''; aplicarPermisos(); })

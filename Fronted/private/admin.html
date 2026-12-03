@@ -24,7 +24,7 @@
       <div class="user" id="userActual"></div>
     </div>
     <div>
-      <button class="btn b-azul" onclick="location.href='/private/mapa.html'">🗺️ Mapa</button>
+      <button class="btn b-azul" onclick="location.href='/private/geomapa.html'">🗺️ Mapa</button>
       <button class="btn b-rojo" id="btnSalir">Salir</button>
     </div>
   </header>
@@ -61,7 +61,6 @@
               <option value="mes">Por mes</option>
             </select>
           </label>
-          <!-- 🔧 NUEVO: Selector de equipo específico -->
           <label style="color:#9fb3c8;font-size:12px;">Equipo específico:
             <select id="selEquipoAnalitica" style="min-width:320px;">
               <option value="">📊 Todos los equipos (vista global)</option>
@@ -106,6 +105,10 @@
           <input type="text" id="buscador" placeholder="🔍 Buscar..." style="width:200px">
           <select id="filtroMunicipio">
             <option value="">Todos los municipios</option>
+          </select>
+          <!-- 🏢 Filtro por unidad dependiente del municipio -->
+          <select id="filtroUnidad" disabled title="Elige primero un municipio">
+            <option value="">Todas las unidades</option>
           </select>
           <select id="filtroTipo">
             <option value="">Todos los tipos</option>
