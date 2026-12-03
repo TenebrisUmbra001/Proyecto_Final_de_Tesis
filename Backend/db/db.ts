@@ -14,7 +14,6 @@ const pool: any = new Pool({
     max: 10
 });
 
-
 const ESQUEMA = `
 CREATE TABLE IF NOT EXISTS usuarios (
   id SERIAL PRIMARY KEY,
@@ -110,6 +109,8 @@ CREATE TABLE IF NOT EXISTS conexiones_globales (
 export async function initDB() {
     await pool.query(ESQUEMA);
     await pool.query(`ALTER TABLE equipos ADD COLUMN IF NOT EXISTS monitoreo VARCHAR(10) DEFAULT 'ping'`);
+    // 🔧 Curvas de conexiones internas: persistir puntos de control como JSON
+    await pool.query(`ALTER TABLE conexiones ADD COLUMN IF NOT EXISTS puntos_control TEXT`);
     console.log('✅ [BD] Esquema PostgreSQL listo');
 }
 
@@ -119,11 +120,6 @@ export async function getContactos() {
 }
 
 export async function getContactosParaPrioridad(prio: string) {
-    // 🔧 LÓGICA CORREGIDA:
-    // prioridad_minima = 'alta'  → solo recibe alertas de prioridad 'alta'
-    // prioridad_minima = 'media' → recibe alertas de prioridad 'media' y 'alta'
-    // prioridad_minima = 'baja'  → recibe todas (baja, media, alta)
-    
     const r = await pool.query(
         `SELECT * FROM contactos_notificacion 
          WHERE activo = TRUE 
@@ -131,7 +127,7 @@ export async function getContactosParaPrioridad(prio: string) {
              (prioridad_minima = 'baja') OR
              (prioridad_minima = 'media' AND $1 IN ('media', 'alta')) OR
              (prioridad_minima = 'alta' AND $1 = 'alta')
-         )`, 
+         )`,
         [prio]
     );
     return r.rows;
@@ -147,8 +143,8 @@ export async function crearContacto(c: any) {
 
 export async function actualizarContacto(id: number, c: any) {
     const r = await pool.query(
-        `UPDATE contactos_notificacion SET nombre=$1, correo=$2, telefono=$3, activo=$4,
-         canal_correo=$5, canal_sms=$6, prioridad_minima=$7 WHERE id=$8 RETURNING *`,
+        `UPDATE contactos_notificacion SET nombre=$1, correo=$2, telefono=$3, activo=$4, canal_correo=$5, canal_sms=$6, prioridad_minima=$7
+         WHERE id=$8 RETURNING *`,
         [c.nombre, c.correo, c.telefono, c.activo, c.canal_correo, c.canal_sms, c.prioridad_minima, id]);
     return r.rows[0];
 }
@@ -182,7 +178,7 @@ export async function registrarSSHInicio(usuarioSistema: string, usuarioSsh: str
 }
 
 export async function registrarSSHFin(idAudit: number) {
-    await pool.query('UPDATE auditoria_ssh SET fin = CURRENT_TIMESTAMP WHERE id=$1', [idAudit]).catch(() => { });
+    await pool.query('UPDATE auditoria_ssh SET fin=CURRENT_TIMESTAMP WHERE id=$1', [idAudit]).catch(() => { });
 }
 
 export async function getAuditoria() {
@@ -236,16 +232,17 @@ export async function actualizarUsuario(id: number, u: any) {
 }
 
 export async function eliminarUsuario(id: number) {
-    await pool.query('DELETE FROM usuarios WHERE id = $1', [id]);
+    await pool.query('DELETE FROM usuarios WHERE id=$1', [id]);
 }
 
 export async function cambiarPasswordUsuario(id: number, passActual: string, passNueva: string): Promise<string | null> {
-    const r = await pool.query('SELECT password_hash FROM usuarios WHERE id = $1', [id]);
+    const r = await pool.query('SELECT password_hash FROM usuarios WHERE id=$1', [id]);
     if (r.rows.length === 0) return 'Usuario no encontrado';
-    const ok = await bcrypt.compare(passActual, r.rows[0].password_hash);
+    const u = r.rows[0];
+    const ok = await bcrypt.compare(passActual, u.password_hash);
     if (!ok) return 'Contraseña actual incorrecta';
     const hash = await bcrypt.hash(passNueva, 10);
-    await pool.query('UPDATE usuarios SET password_hash = $1 WHERE id = $2', [hash, id]);
+    await pool.query('UPDATE usuarios SET password_hash=$1 WHERE id=$2', [hash, id]);
     return null;
 }
 
@@ -259,6 +256,17 @@ export async function migrarUsuariosIniciales() {
     ];
     for (const u of iniciales) await crearUsuario(u);
     console.log('✅ [BD] Usuarios iniciales creados');
+}
+
+// 🔧 Parseo seguro de puntos de control (JSON en TEXT)
+function parsePuntos(raw: any): any[] | undefined {
+    if (!raw) return undefined;
+    try {
+        const arr = JSON.parse(raw);
+        return Array.isArray(arr) && arr.length ? arr : undefined;
+    } catch (e) {
+        return undefined;
+    }
 }
 
 export async function leerTopologiaCompleta(municipioId: string) {
@@ -306,7 +314,8 @@ export async function leerTopologiaCompleta(municipioId: string) {
         resultado.conexiones = conexiones.map((c: any) => ({
             id: c.id, desde: c.desde_id, hasta: c.hasta_id,
             tipo: c.tipo, velocidad: c.velocidad,
-            puertoDesde: c.puerto_desde, puertoHasta: c.puerto_hasta
+            puertoDesde: c.puerto_desde, puertoHasta: c.puerto_hasta,
+            puntosControl: parsePuntos(c.puntos_control)   // 🔧 curvas persistidas
         }));
         return resultado;
     } finally {
@@ -428,10 +437,12 @@ export async function guardarTopologiaCompleta(municipioId: string, municipioNom
         }
 
         for (const con of (datos.conexiones || [])) {
+            // 🔧 Persistir puntos de control de la curva (JSON) o NULL si no hay
+            const puntos = (con.puntosControl && con.puntosControl.length) ? JSON.stringify(con.puntosControl) : null;
             await cliente.query(
-                `INSERT INTO conexiones (id, desde_id, hasta_id, tipo, velocidad, puerto_desde, puerto_hasta)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-                [con.id, con.desde, con.hasta, con.tipo, con.velocidad, con.puertoDesde || null, con.puertoHasta || null]);
+                `INSERT INTO conexiones (id, desde_id, hasta_id, tipo, velocidad, puerto_desde, puerto_hasta, puntos_control)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+                [con.id, con.desde, con.hasta, con.tipo, con.velocidad, con.puertoDesde || null, con.puertoHasta || null, puntos]);
         }
 
         await cliente.query('COMMIT');
@@ -516,7 +527,7 @@ export async function crearConexionGlobal(con: any) {
          (id, desde_id, hasta_id, desde_municipio_id, hasta_municipio_id, tipo, velocidad, puerto_desde, puerto_hasta)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
         [con.id, con.desde_id, con.hasta_id, con.desde_municipio_id, con.hasta_municipio_id,
-         con.tipo, con.velocidad, con.puerto_desde || null, con.puerto_hasta || null]);
+        con.tipo, con.velocidad, con.puerto_desde || null, con.puerto_hasta || null]);
     return r.rows[0];
 }
 
@@ -535,7 +546,7 @@ export async function listarConexionesGlobales() {
 }
 
 export async function eliminarConexionGlobal(id: string) {
-    const r = await pool.query('DELETE FROM conexiones_globales WHERE id = $1', [id]);
+    const r = await pool.query('DELETE FROM conexiones_globales WHERE id=$1', [id]);
     return r.rowCount || 0;
 }
 
